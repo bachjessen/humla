@@ -29,6 +29,228 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use tokio::net::UnixListener;
+use tokio::io::AsyncReadExt;
+
+
+/// Removes an experimental socket when its owner exits or is cancelled.
+struct SocketCleanup(PathBuf);
+
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Experimental audio transport, independent of recording stdout.
+///
+/// The caller owns the task and aborts it when the recording ends.
+/// A failed connection must never affect normal audio capture.
+async fn receive_live_audio(
+    listener: UnixListener,
+    sidecar: PathBuf,
+) -> std::io::Result<usize> {
+    use base64::Engine;
+    use tokio::io::AsyncWriteExt;
+
+    // Accept promptly so Swift can connect while Nemotron loads.
+    // Audio remains isolated from recording stdout.
+    let (mut stream, _) = listener.accept().await?;
+
+    let mut child = Command::new(sidecar)
+        .arg("live-serve")
+        .arg("--engine")
+        .arg("nemotron3")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    let mut input = child.stdin.take().ok_or_else(|| {
+        std::io::Error::other("Nemotron stdin unavailable")
+    })?;
+
+    let output = child.stdout.take().ok_or_else(|| {
+        std::io::Error::other("Nemotron stdout unavailable")
+    })?;
+
+    // Drain stderr independently so diagnostics cannot block inference.
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                // Never log audio or transcript contents.
+                if line.starts_with("humla-error:") {
+                    eprintln!("live speakers: Nemotron reported an error");
+                }
+            }
+        });
+    }
+
+    let mut output = BufReader::new(output).lines();
+
+    // Model loading can take time, especially after an OS update.
+    let ready = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        output.next_line(),
+    )
+    .await
+    .map_err(|_| std::io::Error::other("Nemotron startup timeout"))??
+    .ok_or_else(|| std::io::Error::other("Nemotron exited before ready"))?;
+
+    let ready_event: serde_json::Value =
+        serde_json::from_str(&ready).map_err(std::io::Error::other)?;
+
+    if ready_event["event"] != "ready" {
+        return Err(std::io::Error::other("Nemotron startup failed"));
+    }
+
+    input.write_all(br#"{"op":"start"}"#).await?;
+    input.write_all(b"\n").await?;
+
+    // Drain activity concurrently with audio delivery.
+    // Do not log the large probability arrays.
+    let output_task = tokio::spawn(async move {
+        let mut activity_frames = 0usize;
+
+        while let Some(line) = output.next_line().await? {
+            let event: serde_json::Value =
+                serde_json::from_str(&line)
+                    .map_err(std::io::Error::other)?;
+
+            match event["event"].as_str() {
+                Some("ready") => {
+                    // Nemotron acknowledges the start command.
+                }
+                Some("activity") => {
+                    let frames = event["frames"].as_u64()
+                        .ok_or_else(|| std::io::Error::other(
+                            "Nemotron activity missing frame count"
+                        ))?;
+                    activity_frames += usize::try_from(frames)
+                        .map_err(std::io::Error::other)?;
+                }
+                Some("finished") => {
+                    if activity_frames == 0 {
+                        return Err(std::io::Error::other(
+                            "Nemotron finished without activity frames"
+                        ));
+                    }
+                    return Ok::<usize, std::io::Error>(activity_frames);
+                },
+                Some("error") => {
+                    return Err(std::io::Error::other(
+                        "Nemotron inference failed"
+                    ));
+                }
+                _ => {
+                    return Err(std::io::Error::other(
+                        "Unexpected Nemotron response"
+                    ));
+                }
+            }
+        }
+
+        Err(std::io::Error::other(
+            "Nemotron exited without finished event"
+        ))
+    });
+
+    let mut sequence = 0u64;
+    let mut output_task = output_task;
+
+    let result = tokio::select! {
+        biased;
+
+        outcome = &mut output_task => {
+            match outcome {
+                Ok(Ok(_)) => Err(std::io::Error::other(
+                    "Nemotron finished before audio input ended"
+                )),
+                Ok(Err(e)) => Err(e),
+                Err(e) => Err(std::io::Error::other(e)),
+            }
+        }
+
+        result = async {
+        loop {
+            let mut header = [0u8; 4];
+
+            match stream.read_exact(&mut header).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+
+            let length = u32::from_le_bytes(header) as usize;
+
+            if length == 0 || length > 64 * 1024 || length % 2 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid live audio frame length",
+                ));
+            }
+
+            let mut audio = vec![0u8; length];
+            stream.read_exact(&mut audio).await?;
+
+            // The socket permits 64 KiB, but Nemotron's protocol
+            // accepts at most 16,000 PCM16 samples per request.
+            for chunk in audio.chunks(32_000) {
+                let request = serde_json::json!({
+                    "op": "audio",
+                    "sequence": sequence,
+                    "pcm": base64::engine::general_purpose::STANDARD.encode(chunk),
+                });
+
+                input.write_all(request.to_string().as_bytes()).await?;
+                input.write_all(b"\n").await?;
+                sequence += 1;
+            }
+        }
+
+        input.write_all(br#"{"op":"finish"}"#).await?;
+        input.write_all(b"\n").await?;
+        input.flush().await?;
+        Ok::<(), std::io::Error>(())
+        } => result,
+    };
+
+    drop(input);
+
+    // Finalization is independent of recording shutdown.
+
+    let finalized = if result.is_ok() {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            &mut output_task,
+        ).await {
+            Ok(Ok(Ok(frames))) => Ok(frames),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(e)) => Err(std::io::Error::other(e)),
+            Err(_) => {
+                output_task.abort();
+                Err(std::io::Error::other(
+                    "Nemotron finalization timed out"
+                ))
+            }
+        }
+    } else {
+        output_task.abort();
+        Ok(0)
+    };
+
+    // kill_on_drop prevents an orphaned Nemotron process.
+    drop(child);
+
+    result?;
+    let frames = finalized?;
+    eprintln!("live speakers: completed {frames} activity frames");
+    Ok(frames)
+}
 
 /// Snapshot of the session-derived data the post-stop chain needs.
 /// Captured in `recording_stop` *after* the reader thread finishes (so
@@ -482,9 +704,40 @@ pub async fn recording_start(
     let temp_dir = std::env::temp_dir().join(format!("notes-app-{}", note_id));
     std::fs::create_dir_all(&temp_dir).map_err(err)?;
 
+    // Experimental live speaker transport. Off by default.
+    // The socket is scoped to this recording's temporary directory.
+    let live_socket = if std::env::var_os("HUMLA_LIVE_SPEAKERS").is_some() {
+        // macOS limits Unix socket paths to roughly 104 bytes.
+        // Use a short, unique path independent of the recording directory.
+        let path = PathBuf::from(format!(
+            "/tmp/humla-live-{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        // Never replace an existing socket belonging to another process.
+        if path.exists() {
+            eprintln!("live speakers: socket already exists; disabled");
+            None
+        } else {
+            match UnixListener::bind(&path) {
+                Ok(listener) => Some((path, listener)),
+                Err(e) => {
+                    eprintln!("live speakers: socket unavailable: {e}");
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     let sidecar_path = sidecar_path(&app)?;
     let mut cmd = Command::new(&sidecar_path);
     cmd.arg("--out").arg(&temp_dir);
+
+    if let Some((path, _)) = &live_socket {
+        cmd.arg("--live-speakers-socket").arg(path);
+    }
     cmd.arg("--sys-source").arg(sys_source.arg());
     if keep_awake_enabled(&app) {
         cmd.arg("--keep-awake");
@@ -509,6 +762,13 @@ pub async fn recording_start(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            // The receiver task has not started yet. Remove only the
+            // experimental socket created for this failed capture.
+            if let Some((path, listener)) = live_socket {
+                drop(listener);
+                let _ = std::fs::remove_file(path);
+            }
+
             // Don't leak the lock we just claimed if the sidecar won't start.
             if let Some(id) = &claimed_lock_id {
                 cloud::release_recording_lock(&app, id.clone()).await;
@@ -522,6 +782,25 @@ pub async fn recording_start(
             return Err(format!("spawn audio-capture: {e}"));
         }
     };
+    // Independent of the recording-event reader.
+    // A stalled or disconnected live-speaker transport cannot delay stop.
+    let live_receiver = live_socket.map(|(path, listener)| {
+        let sidecar = crate::diarize::sidecar_path(&app);
+        tokio::spawn(async move {
+            // Also removes the socket when this task is aborted.
+            let _cleanup = SocketCleanup(path);
+
+            let result = match sidecar {
+                Ok(sidecar) => receive_live_audio(listener, sidecar).await.map(|_| ()),
+                Err(e) => Err(std::io::Error::other(e)),
+            };
+
+            if let Err(e) = result {
+                eprintln!("live speakers: transport failed: {e}");
+            }
+        })
+    });
+
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
 
@@ -600,6 +879,31 @@ pub async fn recording_start(
     let inflight_for_reader = inflight.clone();
     let sink_for_reader = state.recording.lock().sink.clone();
     let reader_handle = tokio::spawn(async move {
+        // The experimental receiver belongs to this recording, but
+        // finalization must not delay the recording-event reader.
+        struct LiveReceiverGuard(Option<tokio::task::JoinHandle<()>>);
+
+        impl Drop for LiveReceiverGuard {
+            fn drop(&mut self) {
+                if let Some(mut handle) = self.0.take() {
+                    tokio::spawn(async move {
+                        if tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            &mut handle,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            handle.abort();
+                            let _ = handle.await;
+                            eprintln!("live speakers: shutdown timeout");
+                        }
+                    });
+                }
+            }
+        }
+
+        let _live_receiver = LiveReceiverGuard(live_receiver);
         let mut reader = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = reader.next_line().await {
             let trimmed = line.trim();
@@ -1917,6 +2221,287 @@ mod tests {
             ..snapshot
         };
         assert_eq!(retained_streams(&mic_only), vec!["mic"]);
+    }
+
+
+    /// Exercises the real Unix socket receiver and Nemotron CoreML sidecar.
+    /// Requires the downloaded model; deliberately excluded from normal CI.
+    #[tokio::test]
+    #[ignore = "requires local Nemotron 3 model and built sidecar"]
+    async fn live_audio_reaches_nemotron() {
+        use tokio::io::AsyncWriteExt;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let binary = root.join(
+            "binaries/speaker-diarize-aarch64-apple-darwin"
+        );
+
+        assert!(binary.is_file(), "Nemotron sidecar missing");
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("live.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let receiver = tokio::spawn(async move {
+            receive_live_audio(listener, binary).await
+        });
+
+        let mut producer = tokio::net::UnixStream::connect(&socket)
+            .await
+            .unwrap();
+
+        // Two seconds of 16 kHz mono PCM16 silence.
+        // Each message contains exactly one second.
+        let pcm = vec![0u8; 32_000];
+
+        for _ in 0..2 {
+            producer
+                .write_all(&(pcm.len() as u32).to_le_bytes())
+                .await
+                .unwrap();
+
+            producer.write_all(&pcm).await.unwrap();
+        }
+
+        producer.shutdown().await.unwrap();
+        drop(producer);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            receiver,
+        )
+        .await
+        .expect("Nemotron integration timed out")
+        .expect("Receiver task failed");
+
+        assert!(
+            result.is_ok(),
+            "Nemotron integration failed: {:?}",
+            result.err()
+        );
+    }
+
+
+    /// Manual integration test using a retained Humla recording.
+    #[tokio::test]
+    #[ignore = "requires retained audio and local Nemotron model"]
+    async fn live_audio_processes_saved_recording() {
+        use tokio::io::AsyncWriteExt;
+
+        let audio = std::env::var("HUMLA_TEST_SYS_WAV")
+            .expect("Set HUMLA_TEST_SYS_WAV to a 16 kHz mono PCM16 WAV");
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let binary = root.join(
+            "binaries/speaker-diarize-aarch64-apple-darwin"
+        );
+
+        let samples = crate::wav::read_i16_mono_16k(
+            std::path::Path::new(&audio)
+        )
+        .await
+        .expect("Cannot read test recording");
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("live.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let receiver = tokio::spawn(async move {
+            receive_live_audio(listener, binary).await
+        });
+
+        let started = std::time::Instant::now();
+
+        let mut producer = tokio::net::UnixStream::connect(&socket)
+            .await
+            .unwrap();
+
+        for chunk in samples.chunks(16_000) {
+            let pcm: Vec<u8> = chunk
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect();
+
+            producer
+                .write_all(&(pcm.len() as u32).to_le_bytes())
+                .await
+                .unwrap();
+
+            producer.write_all(&pcm).await.unwrap();
+        }
+
+        producer.shutdown().await.unwrap();
+        drop(producer);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            receiver,
+        )
+        .await
+        .expect("Full-recording integration timed out")
+        .expect("Receiver task failed");
+
+        let frames = result.expect("Nemotron processing failed");
+
+        let expected_frames = (samples.len() + 159) / 160;
+
+        assert!(
+            frames.abs_diff(expected_frames) <= 2,
+            "Expected approximately {expected_frames} frames, got {frames}"
+        );
+
+        println!("Verified activity frames: {frames}");
+
+        println!(
+            "Full-recording integration completed in {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+
+
+    #[tokio::test]
+    #[ignore = "requires local Nemotron model and built sidecar"]
+    async fn live_audio_rejects_invalid_frame() {
+        use tokio::io::AsyncWriteExt;
+
+        let binary = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries/speaker-diarize-aarch64-apple-darwin");
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("live.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let receiver = tokio::spawn(async move {
+            receive_live_audio(listener, binary).await
+        });
+
+        let mut producer = tokio::net::UnixStream::connect(&socket)
+            .await
+            .unwrap();
+
+        // Odd byte count cannot represent complete PCM16 samples.
+        producer.write_all(&3u32.to_le_bytes()).await.unwrap();
+        producer.write_all(&[1, 2, 3]).await.unwrap();
+        producer.shutdown().await.unwrap();
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            receiver,
+        )
+        .await
+        .expect("Receiver hung")
+        .expect("Receiver task failed");
+
+        assert!(
+            result.is_err(),
+            "Malformed audio must not be accepted"
+        );
+    }
+
+
+    /// A failing Nemotron must terminate provisional processing,
+    /// never the recording or transcription pipeline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_audio_stops_on_nemotron_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncWriteExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("mock-nemotron");
+
+        // Mock the actual newline-delimited Nemotron protocol.
+        // Exit with an inference error after the first audio request.
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+printf '%s\n' '{"event":"ready"}'
+while IFS= read -r line; do
+    case "$line" in
+        *'"op":"audio"'*)
+            printf '%s\n' '{"event":"error","message":"injected failure"}'
+            exit 0
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+
+        std::fs::set_permissions(
+            &binary,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let socket = temp.path().join("live.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let receiver = tokio::spawn(async move {
+            receive_live_audio(listener, binary).await
+        });
+
+        let mut producer = tokio::net::UnixStream::connect(&socket)
+            .await
+            .unwrap();
+
+        let pcm = vec![0u8; 32_000];
+
+        producer
+            .write_all(&(pcm.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+
+        producer.write_all(&pcm).await.unwrap();
+
+        // Keep the producer connected. The receiver must detect
+        // Nemotron's failure without waiting for socket EOF.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            receiver,
+        )
+        .await
+        .expect("Receiver did not stop after inference failure")
+        .expect("Receiver task panicked");
+
+        assert!(
+            result.is_err(),
+            "Nemotron inference failure must propagate"
+        );
+
+        drop(producer);
+    }
+
+
+    #[tokio::test]
+    async fn live_socket_cleanup_on_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("live.sock");
+
+        let listener = UnixListener::bind(&path).unwrap();
+        assert!(path.exists());
+
+        let task = tokio::spawn({
+            let path = path.clone();
+
+            async move {
+                let _cleanup = SocketCleanup(path);
+
+                // Signal that the cleanup guard is installed.
+                let _ = listener.accept().await;
+            }
+        });
+
+        // Wait for the task to start before cancelling it.
+        tokio::task::yield_now().await;
+
+        task.abort();
+        let _ = task.await;
+
+        assert!(
+            !path.exists(),
+            "Socket file survived receiver cancellation"
+        );
     }
 
     #[test]

@@ -423,6 +423,107 @@ func runDiarizeNemotron(audioPath: String) async -> Int32 {
     }
 }
 
+
+// MARK: - Experimental live Nemotron diarization
+
+/// Persistent, newline-delimited JSON protocol.
+/// This mode is not connected to recording or transcription.
+func runLiveDiarization() async -> Int32 {
+    guard nemotronFilesPresent() else {
+        writeError("Nemotron 3 model not downloaded")
+        return 1
+    }
+
+    do {
+        let models = try await Nemotron3Models.loadFromHuggingFace(
+            config: nemotronConfig,
+            computeUnits: nemotronComputeUnits
+        )
+        let diarizer = Nemotron3Diarizer(
+            config: nemotronConfig,
+            models: models
+        )
+        var session = LiveDiarizationSession()
+        var emittedFrames = 0
+
+        writeStdout(["event": "ready"])
+
+        while let line = readLine() {
+            do {
+                let request = try LiveDiarizationRequest.parse(line)
+                var nextSession = session
+                try nextSession.accept(request)
+
+                switch request {
+                case .start, .reset:
+                    diarizer.reset()
+                    emittedFrames = 0
+                    writeStdout(["event": "ready"])
+
+                case let .audio(sequence, pcm):
+                    let samples = pcm.withUnsafeBytes { bytes -> [Float] in
+                        let data = bytes.bindMemory(to: UInt8.self)
+                        var result: [Float] = []
+                        result.reserveCapacity(pcm.count / 2)
+                        for i in stride(from: 0, to: pcm.count, by: 2) {
+                            let bits = UInt16(data[i]) | (UInt16(data[i + 1]) << 8)
+                            result.append(Float(Int16(bitPattern: bits)) / 32768.0)
+                        }
+                        return result
+                    }
+
+                    diarizer.appendAudio(samples)
+                    let results = try diarizer.processBufferedAudio()
+
+                    for result in results {
+                        let start = emittedFrames
+                        emittedFrames += result.frameCount
+                        writeStdout([
+                            "event": "activity",
+                            "sequence": sequence,
+                            "start_ms": start * 10,
+                            "frames": result.frameCount,
+                            "speakers": result.numSpeakers,
+                            "probabilities": result.probabilities,
+                        ] as [String: Any])
+                    }
+
+                case .finish:
+                    for result in try diarizer.finishStream() {
+                        let start = emittedFrames
+                        emittedFrames += result.frameCount
+                        writeStdout([
+                            "event": "activity",
+                            "start_ms": start * 10,
+                            "frames": result.frameCount,
+                            "speakers": result.numSpeakers,
+                            "probabilities": result.probabilities,
+                        ] as [String: Any])
+                    }
+                    writeStdout(["event": "finished"])
+                }
+
+                session = nextSession
+            } catch {
+                // A failed inference may have partially advanced the model.
+                // Discard provisional state; recording remains independent.
+                diarizer.reset()
+                session = LiveDiarizationSession()
+                emittedFrames = 0
+                writeStdout([
+                    "event": "error",
+                    "message": String(describing: error),
+                ])
+            }
+        }
+
+        return 0
+    } catch {
+        writeError(error)
+        return 1
+    }
+}
+
 let semaphore = DispatchSemaphore(value: 0)
 var exitCode: Int32 = 0
 
@@ -448,6 +549,12 @@ case "asr-download":
     let id = asrModelId()
     Task {
         exitCode = await runAsrDownload(id)
+        semaphore.signal()
+    }
+    semaphore.wait()
+case "live-serve":
+    Task {
+        exitCode = await runLiveDiarization()
         semaphore.signal()
     }
     semaphore.wait()

@@ -570,9 +570,214 @@ func micChunks(_ samples: [Float], _ buf: AVAudioPCMBuffer) {
     if let echo = liveEcho { echo.pushMic(samples) } else { micWriter.write(buf) }
 }
 
+
+// MARK: - Experimental live speaker audio transport
+
+/// Opened only on the forwarder's background worker.
+private final class LiveSpeakerSocket: @unchecked Sendable {
+    private let fd: Int32
+
+    init?(path: String) {
+        let socketFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard socketFD >= 0 else { return nil }
+
+        var noSigPipe: Int32 = 1
+        let configured = withUnsafePointer(to: &noSigPipe) {
+            Darwin.setsockopt(
+                socketFD, SOL_SOCKET, SO_NOSIGPIPE,
+                $0, socklen_t(MemoryLayout<Int32>.size)
+            )
+        }
+
+        guard configured == 0 else {
+            Darwin.close(socketFD)
+            return nil
+        }
+
+        // Experimental transport must fail rather than wait indefinitely
+        // when the Rust consumer stops reading.
+        var timeout = timeval(tv_sec: 0, tv_usec: 250_000)
+        let timeoutSet = withUnsafePointer(to: &timeout) {
+            Darwin.setsockopt(
+                socketFD, SOL_SOCKET, SO_SNDTIMEO,
+                $0, socklen_t(MemoryLayout<timeval>.size)
+            )
+        }
+
+        guard timeoutSet == 0 else {
+            Darwin.close(socketFD)
+            return nil
+        }
+
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+
+        let bytes = Array(path.utf8CString)
+        let capacity = MemoryLayout.size(ofValue: address.sun_path)
+
+        guard bytes.count <= capacity else {
+            Darwin.close(socketFD)
+            return nil
+        }
+
+        let connected = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: UInt8.self, capacity: 1) { raw in
+                let offset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path)!
+                bytes.withUnsafeBytes { source in
+                    _ = memcpy(
+                        raw.advanced(by: offset),
+                        source.baseAddress!,
+                        bytes.count
+                    )
+                }
+            }
+
+            return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(
+                    socketFD,
+                    $0,
+                    socklen_t(MemoryLayout<sockaddr_un>.size)
+                )
+            }
+        }
+        guard connected == 0 else {
+            Darwin.close(socketFD)
+            return nil
+        }
+
+        fd = socketFD
+    }
+
+    deinit {
+        Darwin.close(fd)
+    }
+
+    func send(_ data: Data) -> Bool {
+        guard !data.isEmpty,
+              data.count <= 64 * 1024 else {
+            return false
+        }
+
+        var length = UInt32(data.count).littleEndian
+        let header = withUnsafeBytes(of: &length) { Data($0) }
+
+        return writeAll(header) && writeAll(data)
+    }
+
+    private func writeAll(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+
+            var offset = 0
+
+            while offset < raw.count {
+                let written = Darwin.write(
+                    fd,
+                    base.advanced(by: offset),
+                    raw.count - offset
+                )
+
+                if written < 0 && errno == EINTR {
+                    continue
+                }
+
+                guard written > 0 else { return false }
+                offset += written
+            }
+
+            return true
+        }
+    }
+}
+
+/// Disabled unless Rust passes a socket path.
+/// Socket connection and writes happen on the background worker.
+let liveSpeakerForwarder: LiveAudioForwarder? = {
+    guard !isImport,
+          let index = args.firstIndex(of: "--live-speakers-socket"),
+          index + 1 < args.count else {
+        return nil
+    }
+
+    let path = args[index + 1]
+
+    // The closure is invoked serially by LiveAudioForwarder.
+    // Socket creation is lazy, so capture startup never waits for it.
+    let connection = LiveSpeakerConnection(path: path)
+
+    return LiveAudioForwarder(capacity: 128 * 1024) { raw in
+        guard raw.count.isMultiple(of: 4) else { return false }
+
+        var pcm = Data(capacity: raw.count / 2)
+
+        raw.withUnsafeBytes { bytes in
+            for offset in stride(from: 0, to: bytes.count, by: 4) {
+                var sample: Float = 0
+
+                withUnsafeMutableBytes(of: &sample) {
+                    $0.copyBytes(from: bytes[offset..<(offset + 4)])
+                }
+
+                let clamped = sample.isFinite
+                    ? max(-1.0, min(1.0, sample))
+                    : 0.0
+
+                let value = Int16(
+                    clamping: Int((clamped * 32768).rounded())
+                )
+
+                var bits = value.littleEndian
+                withUnsafeBytes(of: &bits) {
+                    pcm.append(contentsOf: $0)
+                }
+            }
+        }
+
+        return connection.send(pcm)
+    }
+}()
+
+/// Serial-worker-owned connection. No socket I/O on capture callbacks.
+private final class LiveSpeakerConnection: @unchecked Sendable {
+    private let path: String
+    private var socket: LiveSpeakerSocket?
+
+    init(path: String) {
+        self.path = path
+    }
+
+    func send(_ pcm: Data) -> Bool {
+        if socket == nil {
+            socket = LiveSpeakerSocket(path: path)
+        }
+
+        return socket?.send(pcm) ?? false
+    }
+}
+
 func sysChunks(_ samples: [Float], _ buf: AVAudioPCMBuffer) {
     sysWriter.write(buf)
     liveEcho?.pushSys(samples)
+
+    guard let forwarder = liveSpeakerForwarder else { return }
+
+    // Only copy samples on the capture path.
+    // Conversion and socket I/O run on the background worker.
+    var offset = 0
+
+    while offset < samples.count {
+        let end = min(offset + 16_000, samples.count)
+
+        let raw = samples[offset..<end].withUnsafeBufferPointer {
+            Data(
+                bytes: $0.baseAddress!,
+                count: $0.count * MemoryLayout<Float>.size
+            )
+        }
+
+        guard forwarder.offer(raw) == .accepted else { return }
+        offset = end
+    }
 }
 
 /// What a converter still holds when its input ends.
@@ -1492,6 +1697,8 @@ let shutdown: () -> Void = {
         sysFullWriter.close()
         micWriter.close()
         sysWriter.close()
+        // Experimental processing must never delay recording shutdown.
+        liveSpeakerForwarder?.stop()
         releaseSystemAwake()
         emitCaptureTiming()
         emit(["event": "stopped"])
